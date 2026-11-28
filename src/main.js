@@ -1,9 +1,7 @@
 import tag from 'html-tag-js';
-import yaml from "js-yaml";
-import prettier from "prettier/standalone";
-import toml from "toml";
 import plugin from "../plugin.json";
-import prettierPlugins from './prettierPlugins';
+import { getConfigFile } from './config';
+import { getSelection, moveCursor, offsetToPosition, positionToOffset, replaceChangedText } from './editor';
 
 const pluginId = plugin.id;
 const appSettings = acode.require('settings');
@@ -17,9 +15,16 @@ const actionStack = acode.require('actionStack');
 class AcodePrettier {
     /**@type {Worker} */
     worker = null;
-    workerInitialized = false;
-    /**@type {HTMLScriptElement} */
-    $vendorScript = null;
+    pending = new Map();
+    requestId = 0;
+    latestRequests = new WeakMap();
+    destroyed = false;
+    initialized = false;
+    workerDisabled = false;
+    workerFailures = 0;
+    workerTimedOut = false;
+    configWarnings = new Set();
+    originalOnHide;
     #sideButton;
     /**@type {HTMLElement} */
     #page;
@@ -47,6 +52,7 @@ class AcodePrettier {
         embeddedLanguageFormatting: "auto",
         singleAttributePerLine: false,
         openErrorPageOnErrors: true,
+        allowJavaScriptConfig: false,
         version: 3,
     };
 
@@ -60,14 +66,18 @@ class AcodePrettier {
             backgroundColor: "var(--danger-color)",
             textColor: "var(--danger-text-color)",
             onclick: () => {
-                this.#page.show();
-                helpers.showAd();
+                this.#showLogs();
+                helpers.showAd?.();
             }
         });
 
         const prettierSettings = appSettings.value[plugin.id];
+        // Preserve an existing preference, including across settings migrations.
+        if (typeof prettierSettings?.allowJavaScriptConfig === "boolean") {
+            this.prettierOptions.allowJavaScriptConfig = prettierSettings.allowJavaScriptConfig;
+        }
         if (!prettierSettings || prettierSettings?.version !== this.prettierOptions.version) {
-            appSettings.value[plugin.id] = structuredClone(this.prettierOptions);
+            appSettings.value[plugin.id] = { ...this.prettierOptions };
             appSettings.update();
         } else {
             Object.assign(this.prettierOptions, prettierSettings);
@@ -76,7 +86,7 @@ class AcodePrettier {
     }
 
     static inferParser(filename) {
-        const ext = filename.slice(filename.lastIndexOf(".") + 1);
+        const ext = filename.slice(filename.lastIndexOf(".") + 1).toLowerCase();
         switch (ext) {
             case "html":
             case "htm":
@@ -91,6 +101,8 @@ class AcodePrettier {
 
             case "ts":
             case "tsx":
+            case "mts":
+            case "cts":
                 return "typescript";
 
             case "hbs":
@@ -111,9 +123,6 @@ class AcodePrettier {
             case "mdx":
                 return "mdx";
 
-            case "xml":
-                return "xml";
-
             case "json5":
                 return "json5";
 
@@ -123,11 +132,19 @@ class AcodePrettier {
     }
 
     async init($page) {
+        if (this.initialized) return;
+        this.initialized = true;
+        this.destroyed = false;
+        this.workerDisabled = false;
+        this.workerFailures = 0;
         this.#page = $page;
         this.#page.settitle(`${plugin.name} logs`);
 
+        const onhide = this.#page.onhide;
+        this.originalOnHide = onhide;
         this.#page.onhide = () => {
-            helpers.hideAd();
+            onhide?.call(this.#page);
+            helpers.hideAd?.();
             actionStack.remove(plugin.id);
         };
 
@@ -152,6 +169,8 @@ class AcodePrettier {
             "jsx",
             "ts",
             "tsx",
+            "mts",
+            "cts",
             "vue",
             "json",
             "json5",
@@ -163,7 +182,6 @@ class AcodePrettier {
             "yml",
             "graphql",
             "gql",
-            "xml",
         ];
 
         acode.registerFormatter(pluginId, extensions, this.run);
@@ -171,95 +189,117 @@ class AcodePrettier {
     }
 
     async run() {
-        const { editor, activeFile } = editorManager;
-        const code = editor.getValue();
-        const cursorPos = editor.getCursorPosition();
-        const parser = AcodePrettier.inferParser(activeFile.name);
-        const configFile = await this.#getConfigFile(activeFile);
-        const prettierOptions = configFile || this.prettierOptions;
-        const cursorOptions = {
-            parser,
-            cursorOffset: this.#cursorPosToCursorOffset(cursorPos),
-            filepath: activeFile.name,
-            ...prettierOptions,
-        };
-
-        if (typeof Worker !== "undefined") {
-            this.worker.postMessage({
-                id: activeFile.id,
-                code,
-                cursorOptions,
-            });
-            return;
-        }
-
-        cursorOptions.plugins = prettierPlugins;
-        try {
-            const res = await prettier.formatWithCursor(code, cursorOptions);
-            this.#setValue(activeFile, res);
-        } catch (error) {
-            this.#showError(activeFile.id, error);
-        }
+        return this.#format(false);
     }
 
     async runSelection() {
-        const { editor, activeFile } = editorManager;
-        const selection = editor.getSelection();
-        const range = selection.getRange();
+        return this.#format(true);
+    }
 
-        // If no selection, format entire document
-        if (selection.isEmpty() || (range.start.row === range.end.row && range.start.column === range.end.column)) {
-            return this.run();
-        }
-
-        const parser = AcodePrettier.inferParser(activeFile.name);
-        const configFile = await this.#getConfigFile(activeFile);
-        const prettierOptions = configFile || this.prettierOptions;
-
-        // Get full-line selection range
-        const code = editor.getValue();
-        const { selectionRange, selectedText } = this.#getSelectionText(selection, code);
-
-        // Format only the selected text (not the entire document)
-        const cursorOptions = {
-            parser,
-            filepath: activeFile.name,
-            ...prettierOptions,
-            // Don't use rangeStart/rangeEnd - format the selection as a standalone snippet
-            rangeStart: 0,
-            rangeEnd: Infinity,
-        };
-
-        if (typeof Worker !== "undefined") {
-            this.worker.postMessage({
-                id: activeFile.id,
-                code: selectedText,
-                cursorOptions,
-                isSelection: true,
-                selectionRange,
-            });
-            return;
-        }
-
-        cursorOptions.plugins = prettierPlugins;
+    async #format(selectionOnly) {
+        if (this.destroyed) return;
+        const { editor, activeFile: file } = editorManager;
+        if (!file || file.type === "page") return;
+        let isCurrent = () => !this.destroyed && editorManager.getFile(file.id, "id") === file;
+        let navigate = false;
         try {
-            const res = await prettier.format(selectedText, cursorOptions);
-            this.#setValueForSelection(activeFile, res, selectionRange);
+            if (file.editable === false) {
+                toast("This file is read-only.");
+                return;
+            }
+            const { session } = file;
+            if (!session) return;
+            const code = session.getValue();
+            const requestId = ++this.requestId;
+            this.latestRequests.set(file, requestId);
+            const selection = getSelection(file, editor);
+            const cursorOffset = positionToOffset(code, selection.cursor);
+            const range = selectionOnly ? selection.range : null;
+            const selectionOptions = range ? {
+                rangeStart: positionToOffset(code, { row: range.start.row, column: 0 }),
+                rangeEnd: positionToOffset(code, range.end.column === 0
+                    ? range.end
+                    : { row: range.end.row, column: session.getLine(range.end.row).length }),
+            } : {};
+            isCurrent = () => !this.destroyed
+                && editorManager.getFile(file.id, "id") === file
+                && file.editable !== false
+                && file.session?.doc === session.doc
+                && this.latestRequests.get(file) === requestId
+                && file.session.getValue() === code;
+            const config = await getConfigFile(file, {
+                fs, url, folders: window.addedFolder || [],
+                allowJavaScriptConfig: this.prettierOptions.allowJavaScriptConfig,
+                warn: message => {
+                    if (this.configWarnings.has(message) || this.destroyed) return;
+                    this.configWarnings.add(message);
+                    toast(message);
+                },
+            });
+            if (!isCurrent()) return;
+            const { openErrorPageOnErrors, allowJavaScriptConfig, version, ...options } = config || this.prettierOptions;
+            const cursorOptions = {
+                parser: AcodePrettier.inferParser(file.name),
+                ...options,
+                filepath: file.name,
+                cursorOffset,
+                ...selectionOptions,
+            };
+            navigate = true;
+            const result = await this.#formatCode({ requestId, code, cursorOptions });
+            navigate = false;
+            if (!isCurrent()) return;
+            replaceChangedText(session, code, result.formatted);
+            moveCursor(file, offsetToPosition(result.formatted, result.cursorOffset));
+            this.#removeErrors(file.id);
         } catch (error) {
-            this.#showError(activeFile.id, error);
+            if (isCurrent()) this.#showError(file.id, error, navigate);
         }
     }
 
+    async #formatCode(request) {
+        if (!this.worker && !this.workerDisabled && typeof Worker !== "undefined") this.#initializeWorker();
+        if (!this.worker) {
+            const { formatCode } = await import('./format');
+            return formatCode(request);
+        }
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.pending.delete(request.requestId);
+                reject(new Error("Prettier formatting timed out. Please try again."));
+                this.workerTimedOut = true;
+                this.#resetTimedOutWorker();
+            }, 30000);
+            this.pending.set(request.requestId, { resolve, reject, timer });
+            try {
+                this.worker.postMessage(request);
+            } catch (error) {
+                clearTimeout(timer);
+                this.pending.delete(request.requestId);
+                reject(error);
+                // Uncloneable options affect this request, not the worker or peers.
+                if (error.name === 'DataCloneError') this.#resetTimedOutWorker();
+                else this.#workerFailed();
+            }
+        });
+    }
+
+    #resetTimedOutWorker() {
+        // Let other requests finish before retiring a worker with a timed-out job.
+        if (this.workerTimedOut && !this.pending.size) this.#workerFailed(false);
+    }
+
     destroy() {
+        if (!this.initialized) return;
+        this.initialized = false;
+        this.destroyed = true;
+        this.latestRequests = new WeakMap();
+        this.#workerFailed();
         this.#sideButton?.hide();
         this.#page?.hide();
+        this.#page.onhide = this.originalOnHide;
+        this.configWarnings.clear();
         acode.unregisterFormatter(plugin.id);
-        if (this.worker) {
-            this.worker.terminate();
-        }
-        if (this.$vendorScript) {
-            this.$vendorScript.remove();
-        }
 
         this.commands.forEach(command => {
             editorManager.editor.commands.removeCommand(command);
@@ -267,137 +307,54 @@ class AcodePrettier {
         editorManager.off('remove-file', this.removeErrorsByFile);
     }
 
-    #cursorPosToCursorOffset(cursorPos) {
-        return this.#positionToOffset(cursorPos);
-    }
-
-    #positionToOffset(position) {
-        let { row, column } = position;
-        const { editor } = editorManager;
-        const lines = editor.getValue().split("\n");
-
-        for (let i = 0; i < row; ++i) {
-            column += lines[i].length + 1; // +1 for newline character
-        }
-        return column;
-    }
-
-    #getSelectionText(selection, code) {
-        const range = selection.getRange();
-        const lines = code.split("\n");
-
-        // Expand to full lines
-        const startRow = range.start.row;
-        let endRow = range.end.row;
-
-        // If selection ends at column 0, don't include that line
-        if (range.end.column === 0 && endRow > startRow) {
-            endRow--;
-        }
-
-        // Ensure endRow is within bounds
-        endRow = Math.min(endRow, lines.length - 1);
-
-        // Store the actual selection range for replacement
-        const selectionRange = {
-            start: { row: startRow, column: 0 },
-            end: { row: endRow, column: lines[endRow]?.length ?? 0 }
-        };
-
-        // Extract the selected lines
-        const selectedLines = lines.slice(startRow, endRow + 1);
-        const selectedText = selectedLines.join("\n");
-
-        return { selectionRange, selectedText };
-    }
-
-    #cursorOffsetToCursorPos(cursorOffset) {
-        const { editor } = editorManager;
-        const lines = editor.getValue().split("\n");
-        const linesCount = lines.length;
-        let row = 0;
-        let column = 0;
-
-        for (let i = 0; i < linesCount; i++) {
-            if (column + lines[i].length + (i !== linesCount - 1 ? 1 : 0) > cursorOffset) { // +1 for newline, but not for the last line
-                row = i;
-                column = cursorOffset - column;
-                break;
-            }
-            column += lines[i].length + 1; // +1 for newline character
-        }
-
-        return {
-            row,
-            column,
-        };
-    }
-
     #initializeWorker() {
-        this.worker = new Worker(new URL("./worker.js", import.meta.url));
-        this.worker.onmessage = (e) => {
-            const { id, res, error, action, isSelection, selectionRange } = e.data;
-            if (action === "script loaded") {
-                this.workerInitialized = true;
-                return;
-            }
-
-            if (action === "code format") {
-                if (error) {
-                    this.#showError(id, error);
-                    return;
-                }
-
-                const file = editorManager.getFile(id, "id");
-                if (!file) return;
-
-                if (isSelection && selectionRange) {
-                    this.#setValueForSelection(file, res, selectionRange);
-                } else {
-                    this.#setValue(file, res);
-                }
-            }
-        };
-    }
-
-    #setValue(file, formattedCode) {
-        const { session } = file;
-
-        // Get the full document range
-        const lastRow = session.getLength() - 1;
-        const lastColumn = session.getLine(lastRow).length;
-        const fullRange = {
-            start: { row: 0, column: 0 },
-            end: { row: lastRow, column: lastColumn }
-        };
-
-        // Replace the entire document content
-        // This preserves editor state better than setValue()
-        session.replace(fullRange, formattedCode.formatted);
-
-        // Restore cursor position
-        session.selection.moveCursorToPosition(this.#cursorOffsetToCursorPos(formattedCode.cursorOffset));
-        this.#removeErrors(file.id);
-    }
-
-    #setValueForSelection(file, formattedText, selectionRange) {
-        const { session } = file;
-
-        // For selection formatting, the result is either a string (from prettier.format)
-        // or an object with 'formatted' property (from formatWithCursor)
-        let formatted = typeof formattedText === 'string' ? formattedText : formattedText.formatted;
-
-        // Remove trailing newline added by Prettier
-        if (formatted.endsWith('\n')) {
-            formatted = formatted.slice(0, -1);
+        try {
+            this.worker = new Worker(new URL("./worker.js", import.meta.url));
+            this.worker.onmessage = ({ data }) => {
+                const pending = this.pending.get(data.requestId);
+                if (!pending) return;
+                clearTimeout(pending.timer);
+                this.pending.delete(data.requestId);
+                this.workerFailures = 0;
+                this.#resetTimedOutWorker();
+                if (data.error) pending.reject(data.error);
+                else pending.resolve(data.res);
+            };
+            this.worker.onerror = (event) => {
+                event.preventDefault();
+                this.#workerFailed();
+            };
+            this.worker.onmessageerror = () => this.#workerFailed();
+        } catch {
+            // WebViews without worker support can still format on the main thread.
+            this.worker = null;
+            this.workerDisabled = true;
         }
+    }
 
-        // Replace only the selected range
-        session.replace(selectionRange, formatted);
+    #workerFailed(countFailure = true) {
+        this.workerTimedOut = false;
+        if (countFailure && !this.destroyed && ++this.workerFailures >= 2) this.workerDisabled = true;
+        if (this.worker) {
+            this.worker.onmessage = null;
+            this.worker.onerror = null;
+            this.worker.onmessageerror = null;
+            this.worker.terminate();
+        }
+        this.worker = null;
+        for (const { reject, timer } of this.pending.values()) {
+            clearTimeout(timer);
+            reject(new Error("Prettier worker stopped. Please try formatting again."));
+        }
+        this.pending.clear();
+    }
 
-        // Clear selection after formatting
-        session.selection.clearSelection();
-        this.#removeErrors(file.id);
+    #showLogs() {
+        const parent = this.#page.parentElement;
+        const pages = parent?.querySelectorAll(':scope > wc-page');
+        if (pages?.[pages.length - 1] === this.#page && actionStack.has(plugin.id)) return;
+        actionStack.remove(plugin.id);
+        this.#page.show();
     }
 
     /**
@@ -405,12 +362,13 @@ class AcodePrettier {
      * @param {string} fileId 
      * @param {Error} error 
      */
-    #showError(fileId, error) {
-        const message = error.message;
+    #showError(fileId, error, navigate = false) {
+        const message = error.message || String(error);
         const now = new Date();
         const localDateTime = `${now.toLocaleDateString()} ${now.toLocaleTimeString()}`;
-        const [line, column] = message.match(/\d+:\d+/)?.[0]?.split(':') || [];
+        const [line, column] = (navigate && message.match(/\d+:\d+/)?.[0]?.split(':')) || [];
         const file = editorManager.getFile(fileId, 'id');
+        if (!file) return;
         const $error = tag('div', {
             dataset: {
                 file: fileId,
@@ -418,7 +376,9 @@ class AcodePrettier {
             },
             onclick: () => {
                 if (!line || !column) return
-                file.session.selection.moveCursorToPosition({
+                if (editorManager.getFile(fileId, "id") !== file) return;
+                file.makeActive?.();
+                moveCursor(file, {
                     row: +line - 1,
                     column: +column - 1
                 });
@@ -429,20 +389,24 @@ class AcodePrettier {
                 padding: '5px',
                 marginBottom: '5px',
             },
-            innerHTML: `<code style="overflow: auto; color: var(--danger-color)"><pre>${error.message}</pre></code>
-<div style="display: flex; justify-content: space-between; align-items: center;">
-    <span>${file.name} (${line}:${column})</span><span>${localDateTime}</span>
-</div>`,
+            children: [
+                tag('pre', {
+                    textContent: message,
+                    style: { overflow: 'auto', color: 'var(--danger-color)' },
+                }),
+                tag('div', {
+                    textContent: `${file.name}${line ? ` (${line}:${column})` : ''} — ${localDateTime}`,
+                }),
+            ],
         });
         this.#sideButton?.show();
-        this.#page.prepend($error);
+        const body = this.#page.body || this.#page;
+        body.prepend($error);
 
-        if (this.#page.childElementCount > 10) {
-            this.#page.lastChild.remove();
-        }
+        for (const entry of [...body.querySelectorAll('[data-type="error"]')].slice(10)) entry.remove();
 
         if (this.prettierOptions.openErrorPageOnErrors) {
-            this.#page.show();
+            this.#showLogs();
         } else {
             toast(
                 this.#sideButton && appSettings.value.showSideButtons
@@ -453,95 +417,16 @@ class AcodePrettier {
     }
 
     removeErrorsByFile(file) {
-        this.#removeErrors(file.id);
+        if (file?.id !== undefined) this.#removeErrors(file.id);
     }
 
     #removeErrors(fileId) {
-        const $errors = this.#page.getAll(`[data-file="${fileId}"]`);
+        const $errors = [...this.#page.getAll('[data-type="error"]')].filter(entry => entry.dataset.file === String(fileId));
         for (const $error of $errors) {
             $error.remove();
         }
-        if (!this.#page.get('[data-type=error')) {
+        if (!this.#page.get('[data-type="error"]')) {
             this.#sideButton?.hide();
-        }
-    }
-
-    async #getConfigFile(activeFile) {
-        const { uri } = activeFile;
-        if (!uri) return;
-
-        const { addedFolder } = window;
-        let root = '';
-        addedFolder.forEach((folder) => {
-            const { url } = folder;
-            if (url.startsWith(uri)) {
-                if (url.length < root.length || !root) {
-                    root = url;
-                }
-            }
-        });
-
-        root = root || url.dirname(uri);
-        const promises = [
-            ".prettierrc",
-            ".prettierrc.json",
-            ".prettierrc.yaml",
-            ".prettierrc.yml",
-            ".prettierrc.toml",
-            ".prettierrc.js",
-            ".prettier.config.js",
-            ".prettierrc.mjs",
-            ".prettierrc.config.mjs",
-            ".prettierrc.cjs",
-            ".prettierrc.config.cjs",
-        ].map(async (filename) => {
-            const configFile = url.join(root, filename);
-            if (await fs(configFile).exists()) {
-                return configFile;
-            }
-        });
-
-        const configFiles = await Promise.all(promises);
-        const configFile = configFiles.find((configFile) => configFile);
-
-        if (!configFile) return;
-
-        switch (url.basename(configFile)) {
-            case ".prettierrc":
-            case ".prettierrc.json":
-                return await fs(configFile).readFile('json');
-            case ".prettierrc.yaml":
-            case ".prettierrc.yml": {
-                const text = await fs(configFile).readFile('utf-8');
-                return yaml.load(text);
-            }
-            case ".prettierrc.toml": {
-                const text = await fs(configFile).readFile('utf-8');
-                return toml.parse(text);
-            }
-            case ".prettierrc.js":
-            case "prettier.config.js":
-            case ".prettierrc.mjs":
-            case ".prettierrc.config.mjs": {
-                const text = await fs(configFile).readFile('utf-8');
-                const regex = /export\s+default(\s+const\s+\w+\s*=(?!=)|(?!\s+const\b))/;
-                const addToWindow = text.replace(regex, "window.prettierConfig = ");
-                // biome-ignore lint/security/noGlobalEval: trusted file
-                const prettierConfig = eval(addToWindow);
-                delete window.prettierConfig;
-                return prettierConfig;
-            }
-
-            case ".prettierrc.cjs":
-            case ".prettierrc.config.cjs": {
-                const text = await fs(configFile).readFile('utf-8');
-                const regex = /module\.exports\s*=\s*(\s+const\s+\w+\s*=(?!=)|(?!\s+const\b))/;
-                const addToWindow = text.replace(regex, "window.prettierConfig = ");
-                // biome-ignore lint/security/noGlobalEval: trusted file
-                const prettierConfig = eval(addToWindow);
-                delete window.prettierConfig;
-                return prettierConfig;
-            }
         }
     }
 
@@ -556,13 +441,19 @@ class AcodePrettier {
             {
                 name: "Prettier Logs",
                 description: "View logs of prettier errors.",
-                exec: () => this.#page.show(),
+                exec: () => this.#showLogs(),
             },
         ]
     }
 
     get settings() {
         return [
+            {
+                key: "allowJavaScriptConfig",
+                text: "Allow JavaScript configs",
+                info: "Disabled by default. Enable only for trusted projects: JavaScript configs run with Acode privileges.",
+                checkbox: this.prettierOptions.allowJavaScriptConfig,
+            },
             {
                 key: "openErrorPageOnErrors",
                 text: "Open logs page on error",
@@ -725,13 +616,9 @@ class AcodePrettier {
 
 if (window.acode) {
     const prettier = new AcodePrettier();
-    acode.setPluginInit(pluginId, (baseUrl, $page, { cacheFileUrl, cacheFile }) => {
-        if (!baseUrl.endsWith("/")) {
-            baseUrl += "/";
-        }
-        prettier.baseUrl = baseUrl;
-        prettier.init($page, cacheFile, cacheFileUrl);
-    }, { list: prettier.settings, cb: prettier.onSettingsChange });
+    acode.setPluginInit(pluginId, (_baseUrl, $page) => prettier.init($page), {
+        list: prettier.settings, cb: prettier.onSettingsChange,
+    });
     acode.setPluginUnmount(pluginId, () => {
         prettier.destroy();
     });

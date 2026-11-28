@@ -1,23 +1,12 @@
-import prettier from "prettier/standalone";
-import prettierPlugins from './prettierPlugins';
+import { formatCode } from './format';
 
-
-self.onmessage = async (e) => {
-    const { id, code, cursorOptions, action, scriptUrl, isSelection, selectionRange } = e.data;
-    if (action === "load script") {
-        importScripts(scriptUrl);
-        self.postMessage({ action: "script loaded" });
-        return;
-    }
-
-    cursorOptions.plugins = prettierPlugins;
+self.onmessage = async ({ data }) => {
+    const { requestId, code, cursorOptions } = data;
     try {
-        // For selections, use format() instead of formatWithCursor()
-        const res = isSelection
-            ? await prettier.format(code, cursorOptions)
-            : await prettier.formatWithCursor(code, cursorOptions);
-        self.postMessage({ id, action: "code format", res, isSelection, selectionRange });
+        const res = await formatCode({ code, cursorOptions });
+        self.postMessage({ requestId, res });
     } catch (error) {
-        self.postMessage({ id, action: "code format", error });
+        // Error properties are not reliably structured-cloned by every WebView.
+        self.postMessage({ requestId, error: { message: error.message } });
     }
 };

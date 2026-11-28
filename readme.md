@@ -1,6 +1,6 @@
 # Acode Plugin: Prettier
 
-![Version](https://img.shields.io/badge/version-2.0.2-blue.svg)
+![Version](https://img.shields.io/badge/version-2.0.4-blue.svg)
 ![License](https://img.shields.io/badge/license-MIT-green.svg)
 
 Prettier is an opinionated code formatter that enforces a consistent style across your codebase. It automatically formats your code by parsing it and re-printing it with its own rules, taking the maximum line length into account and wrapping code when necessary.
@@ -60,7 +60,7 @@ This plugin provides powerful formatting capabilities to help you maintain clean
 - **Format Selection**: Need to format just a specific section? Select the lines you want to format and use the "Prettier: Format Selection" command. Perfect for cleaning up specific code blocks without affecting the rest of your file.
   - Keyboard shortcut: `Ctrl-Shift-F` (with external keyboard)
   - Smart behavior: Formats your selection when text is highlighted, or the entire document if nothing is selected
-  - Automatically expands partial line selections to full lines for proper formatting
+  - Expands partial line selections to full lines and formats them in document context. Prettier may expand the range to a complete syntax node.
 
 - **Configuration Support**: Respects `.prettierrc` and other Prettier configuration files in your project. This means your formatting preferences travel with your code, ensuring consistency across team members and devices.
 
@@ -87,7 +87,7 @@ Prettier can format files in multiple languages and frameworks. This plugin supp
 ![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white)
 ![React](https://img.shields.io/badge/React-61DAFB?style=flat&logo=react&logoColor=black)
 
-**Extensions:** `.js` `.cjs` `.es` `.mjs` `.jsx` `.ts` `.tsx`
+**Extensions:** `.js` `.cjs` `.es` `.mjs` `.jsx` `.ts` `.tsx` `.mts` `.cts`
 
 ### Frameworks & Libraries
 ![Vue](https://img.shields.io/badge/Vue.js-4FC08D?style=flat&logo=vuedotjs&logoColor=white)
@@ -125,15 +125,16 @@ The plugin supports multiple ways to configure Prettier's formatting behavior. Y
 
 ### Configuration Files
 
-The plugin automatically looks for Prettier configuration files in your project root directory. Place one of these files at the root of your project:
+The plugin looks beside the current file and then walks up to its nearest opened workspace root. This includes Android SAF tree roots and nested workspace folders. Without an opened workspace, it checks only the file’s directory. The nearest configuration wins:
 
+- `package.json` or `package.yaml` with a `prettier` object
 - `.prettierrc` (JSON or YAML format)
-- `.prettierrc.json`
+- `.prettierrc.json` / `.prettierrc.json5`
 - `.prettierrc.yaml` / `.prettierrc.yml`
 - `.prettierrc.toml`
 - `.prettierrc.js` / `prettier.config.js`
-- `.prettierrc.mjs` / `.prettierrc.config.mjs`
-- `.prettierrc.cjs` / `.prettierrc.config.cjs`
+- `.prettierrc.mjs` / `prettier.config.mjs`
+- `.prettierrc.cjs` / `prettier.config.cjs`
 
 **Example 1: Basic `.prettierrc` with 2-space indentation**
 ```json
@@ -161,19 +162,20 @@ The plugin automatically looks for Prettier configuration files in your project 
 
 **Configuration Priority:**
 
-When multiple configuration sources exist, Prettier uses this priority order (highest to lowest):
-1. Configuration file in the project root (`.prettierrc`, `.prettierrc.json`, etc.)
-2. `prettier` key in `package.json`
-3. Plugin settings (configured in Acode's plugin settings)
+Within the same directory, the `prettier` object in `package.json` takes priority over standalone configuration files. Lookup uses directory listings when available. Android’s built-in external-storage SAF provider uses one complete listing per level; other providers also probe omitted config names because listings may be partial or hide dotfiles. If listing fails, concurrent existence checks are used. Failed candidate probes are skipped; an unreadable or invalid selected config still reports an error. Configs are checked again on every format so external edits take effect immediately. If no config exists, the plugin settings apply. A project config uses Prettier defaults for options it does not specify.
 
-If no configuration is found, Prettier uses its default settings.
+JavaScript configs must export a self-contained object (`export default` or `module.exports`). They execute with Acode privileges, so only use JavaScript configs from projects you trust. Keep **Allow JavaScript configs** disabled for untrusted projects; enable it in plugin settings only when you trust the config code. Disabled JavaScript configs are skipped with a warning once per config per session, allowing other configs in the directory, parent configs, or plugin settings to apply. JSON, JSON5, YAML, and TOML remain available. New installs and upgrades without a saved preference default to disabled. Existing saved enabled/disabled preferences are preserved, including during settings migrations. Node imports, shared config packages, TypeScript configs, external formatter plugins, and `overrides` are not supported. External `plugins` and `overrides` are ignored with a one-time warning per config during the plugin session; base options still apply. Empty arrays do not warn. XML is not registered because no XML parser is bundled.
+
+### Troubleshooting syntax errors
+
+Prettier formats valid syntax; it cannot repair incomplete code. For example, `import Navbar from` needs a module path before the following `import './globals.css'` statement. Fix the incomplete import and format again. Failed formatting leaves your code unchanged. Tap a log entry to navigate to its location, or press Back to close the logs.
 
 ### Available Settings
 
 If you prefer not to use configuration files, you can customize all formatting options directly in the plugin settings. Available options include:
 
 - **printWidth** - Maximum line length before wrapping (default: 80)
-- **tabWidth** - Number of spaces per indentation level (default: 2)
+- **tabWidth** - Number of spaces per indentation level (default: 4)
 - **useTabs** - Use tabs instead of spaces for indentation (default: false)
 - **semi** - Add semicolons at the end of statements (default: true)
 - **singleQuote** - Use single quotes instead of double quotes (default: false)
@@ -216,6 +218,25 @@ If you encounter any problems or have suggestions for improvements:
 - **Prettier Documentation**: For Prettier-specific questions, see [prettier.io/docs](https://prettier.io/docs)
 
 Your feedback helps make this plugin better for everyone!
+
+## Development
+
+Use Node.js 22.22.2+, 24.15+ (LTS recommended), or 26+:
+
+```sh
+npm ci
+npm test
+npm run build-release
+npm run test:release
+```
+
+The Node engine range follows jsdom’s supported releases.
+
+The release archive is `dist.zip`; its manifest lists the actual generated worker chunks. Babel stays on the compatible 7.x line to avoid an unrelated compiler migration. Tests cover formatting, selections, worker races/lifecycle, safe logs/back navigation, config lookup, and bundled language parsers.
+
+Build, packaging, and development-server scripts live in `dev/`; `.vscode/` contains only editor settings. The plain development build does not package a ZIP. `npm run start-dev` explicitly enables archive packaging for watch builds, and its public tunnel serves **only `/dist.zip`**. Archive creation is asynchronous and the completed ZIP is replaced atomically.
+
+The main-thread fallback loads on demand and shares its parser chunk with the worker. Flow, Acorn, and Meriyah remain available through an explicit config `parser` option. Vendor syntax is transpiled with Babel; BigInt exponentiation stays native because `Math.pow` cannot accept BigInts. The inherited browserslist is a transpilation target, not a guarantee of runtime/API support in old WebViews. The lowest WebView verified for this release is Android WebView 124; older engines and iOS have not been validated.
 
 ## Contributing
 

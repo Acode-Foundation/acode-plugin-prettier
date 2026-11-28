@@ -1,21 +1,19 @@
-const { exec } = require('child_process');
-const fs = require("fs");
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+const run = promisify(execFile);
 const path = require("path");
 
 module.exports = (env, options) => {
 	const { mode = "development" } = options;
 
-	if (mode === 'production') {
-		// remove dist folder
-		fs.rmdirSync(path.resolve(__dirname, "dist"), { recursive: true });
-	}
-
 	const main = {
 		mode,
+		context: __dirname,
 		entry: {
 			main: "./src/main.js",
 		},
 		output: {
+			clean: true,
 			path: path.resolve(__dirname, "dist"),
 			filename: "[name].js",
 			chunkFilename: "[name].js",
@@ -28,7 +26,8 @@ module.exports = (env, options) => {
 						{
 							loader: 'babel-loader',
 							options: {
-								presets: ['@babel/preset-env'],
+								// Math.pow cannot accept BigInts used by TOML.
+								presets: [['@babel/preset-env', { exclude: ['@babel/plugin-transform-exponentiation-operator'] }]],
 							},
 						},
 					],
@@ -38,15 +37,10 @@ module.exports = (env, options) => {
 		plugins: [
 			{
 				apply: (compiler) => {
-					compiler.hooks.afterDone.tap('pack-zip', () => {
-						// run pack-zip.js
-						exec('node .vscode/pack-zip.js', (err, stdout, stderr) => {
-							if (err) {
-								console.error(err);
-								return;
-							}
-							console.log(stdout);
-						});
+					compiler.hooks.afterEmit.tapPromise('pack-zip', async (compilation) => {
+						if (compilation.errors.length || (mode !== 'production' && !env?.pack)) return;
+						const { stdout } = await run(process.execPath, [path.resolve(__dirname, 'dev/pack-zip.js')], { cwd: __dirname });
+						console.log(stdout.trim());
 					});
 				}
 			}
