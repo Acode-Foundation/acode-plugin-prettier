@@ -2,7 +2,7 @@
   "id": "acode.plugin.prettier",
   "name": "Prettier",
   "main": "dist/main.js",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "readme": "readme.md",
   "icon": "icon.png",
   "type": "free",

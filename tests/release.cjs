@@ -92,7 +92,7 @@ test('built main-thread fallback dynamically loads actual release chunks', { tim
             assert.equal(page.body.children.length, 0, page.body.textContent);
         }
         configs.clear();
-        configs.set('/project/prettier.config.js', 'globalThis.qaConfigExecuted=true; module.exports={semi:false};');
+        configs.set('/project/prettier.config.js', 'globalThis.qaConfigExecuted=true; export default{semi:false};');
         session.setValue('const lazy=1'); await format();
         assert.equal(session.getValue(), 'const lazy = 1;\n');
         assert.equal(dom.window.qaConfigExecuted, undefined, 'new installs do not execute JS configs');

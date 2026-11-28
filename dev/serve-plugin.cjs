@@ -14,21 +14,36 @@ module.exports = function handleRequest(req, res) {
     return;
   }
   const archive = path.resolve(__dirname, '../dist.zip');
-  fs.stat(archive, (error, stat) => {
-    if (error || !stat.isFile()) {
+  // Keep size and bytes tied to one open file even when a rebuild renames the ZIP.
+  fs.open(archive, 'r', (error, fd) => {
+    if (error) {
+      if (res.destroyed) return;
       res.writeHead(404);
       res.end('Build the plugin first.');
       return;
     }
-    res.writeHead(200, {
-      'Content-Type': 'application/zip',
-      'Content-Length': stat.size,
-      'Cache-Control': 'no-store',
+    fs.fstat(fd, (error, stat) => {
+      if (error || !stat.isFile() || res.destroyed) {
+        fs.close(fd, () => {});
+        if (res.destroyed) return;
+        res.writeHead(404);
+        res.end('Build the plugin first.');
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Length': stat.size,
+        'Cache-Control': 'no-store',
+      });
+      if (req.method === 'HEAD') {
+        fs.close(fd, () => {});
+        res.end();
+        return;
+      }
+      const stream = fs.createReadStream(archive, { fd, autoClose: true });
+      stream.on('error', error => res.destroy(error));
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
     });
-    if (req.method === 'HEAD') return res.end();
-    const stream = fs.createReadStream(archive);
-    stream.on('error', error => res.destroy(error));
-    res.on('close', () => stream.destroy());
-    stream.pipe(res);
   });
 };

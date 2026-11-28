@@ -34,7 +34,7 @@ export function parseConfig(filename, text, { allowJavaScriptConfig = false, war
         }
         const module = { exports: {} };
         // Explicit opt-in: JavaScript configs execute with WebView privileges.
-        const source = text.replace(/\bexport\s+default\s+/, 'module.exports = ');
+        const source = text.replace(/\bexport\s+default\b\s*/, 'module.exports = ');
         new Function('module', 'exports', source)(module, module.exports);
         config = module.exports;
     } else {

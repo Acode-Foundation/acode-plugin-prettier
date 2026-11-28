@@ -1,3 +1,11 @@
+# 2.0.4
+
+- Fix JavaScript configs using compact default exports such as `export default{semi:false}` when JavaScript configs are enabled.
+- Keep development ZIP downloads consistent when a rebuild replaces the archive mid-request.
+- Add formatter-level CodeMirror regression coverage for selections, tab switching, cursor restoration, and edits made while formatting.
+
+Verified with 34 regression tests, three release tests, and Android 15 / WebView 124 running Acode 1.13.5: compact JS exports and delayed selection formatting across real CodeMirror tabs pass. The download regression deterministically replaces the archive between its size check and streaming. Existing parser-bundle size warning remains.
+
 # 2.0.3
 
 - Fix logs remaining open after Android Back when Acode lacks `helpers.hideAd`.

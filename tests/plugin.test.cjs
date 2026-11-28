@@ -642,3 +642,75 @@ test('saved JS config preferences survive loading and settings migration; missin
         } finally { e.destroy(); e.close(); env = undefined; }
     }
 });
+
+
+test('enabled JS configs accept compact, parenthesized and spaced default exports', () => {
+    for (const source of ['export default{semi:false};', 'export default({semi:false});', 'export default /* config */ {semi:false};', 'const options={semi:false}; export default options;']) {
+        assert.equal(parseConfig('prettier.config.mjs', source, { allowJavaScriptConfig: true }).semi, false, source);
+        assert.equal(parseConfig('prettier.config.mjs', source), undefined, 'disabled configs stay disabled');
+    }
+});
+
+// Match Acode's fresh Proxy over a captured EditorState, Ace-compatible methods,
+// active EditorView dispatch and inactive-file state replacement (editorFile.js).
+function addCodeMirrorFile(e, name, code) {
+    const { EditorState } = require('@codemirror/state');
+    let state = EditorState.create({ doc: code });
+    const manager = e.manager;
+    const file = { id: String(e.files.size + 1), name,
+        get session() {
+            return new Proxy(state, { get(target, key) {
+                if (key === 'getValue') return () => target.doc.toString();
+                if (key === 'getLine') return row => target.doc.line(row + 1).text;
+                if (key === 'replace') return (range, insert) => {
+                    const offset = pos => target.doc.line(pos.row + 1).from + pos.column;
+                    const spec = { changes: { from: offset(range.start), to: offset(range.end), insert } };
+                    if (manager.activeFile === file) manager.editor.dispatch(spec);
+                    else file.session = target.update(spec).state;
+                };
+                const value = target[key];
+                return typeof value === 'function' ? value.bind(target) : value;
+            } });
+        },
+        set session(value) { state = value; },
+        makeActive() { manager.activeFile = file; manager.editor.state = state; },
+    };
+    manager.editor.dispatch = spec => {
+        manager.editor.state = manager.editor.state.update(spec).state;
+        manager.activeFile.session = manager.editor.state;
+    };
+    e.files.set(file.id, file); file.makeActive(); return file;
+}
+
+test('registered formatter applies CodeMirror selections to the captured tab and discards edited results', async () => {
+    const e = await setup(DeferredWorker);
+    const original = 'const first=1\nconst selected={x:1}\nconst untouched=3';
+    const file = addCodeMirrorFile(e, 'cm.js', original);
+    const doc = e.manager.editor.state.doc;
+    // Selection can be newer in the live editor than the cached file session.
+    e.manager.editor.state = e.manager.editor.state.update({ selection: {
+        anchor: doc.line(2).from + 6, head: doc.line(2).to,
+    } }).state;
+    const pending = e.commands['Prettier: Format Selection'].exec(); await tick();
+    const worker = DeferredWorker.current;
+    assert.equal(worker.requests[0].cursorOptions.rangeStart, doc.line(2).from);
+    assert.equal(worker.requests[0].cursorOptions.rangeEnd, doc.line(2).to);
+    const other = addCodeMirrorFile(e, 'other.js', 'const other=4');
+    const otherState = e.manager.editor.state;
+    await worker.finish(); await pending;
+    assert.equal(file.session.getValue(), 'const first=1\nconst selected = { x: 1 };\nconst untouched=3');
+    assert.equal(file.session.selection.main.head, file.session.doc.line(2).to - 1, 'cursor stays before the inserted semicolon');
+    assert.equal(other.session.getValue(), 'const other=4');
+    assert.equal(e.manager.editor.state, otherState, 'inactive formatting must not dispatch into the current tab');
+    file.makeActive();
+    const run = e.format(); await tick();
+    await worker.finish(1); await run;
+    assert.equal(file.session.getValue(), 'const first = 1;\nconst selected = { x: 1 };\nconst untouched = 3;\n');
+    e.manager.editor.dispatch({ changes: { from: 0, to: file.session.doc.length, insert: 'const stale=5' } });
+    const stale = e.format(); await tick();
+    e.manager.editor.dispatch({ changes: { from: 0, insert: '// newer edit\n' } });
+    const edited = file.session.getValue();
+    await worker.finish(2); await stale;
+    assert.equal(file.session.getValue(), edited);
+    assert.equal(e.body.children.length, 0);
+});
