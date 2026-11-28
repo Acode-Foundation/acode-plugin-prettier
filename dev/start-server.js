@@ -1,11 +1,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
+const handleRequest = require('./serve-plugin.cjs');
 const ngrok = require('@ngrok/ngrok');
 const os = require('node:os');
 
 const PORT = 5500;
-const PROJECT_ROOT = path.resolve(__dirname, '..');
 const NGROK_CONFIG_PATHS = [
   path.join(os.homedir(), '.config', 'ngrok', 'ngrok.yml'),
   path.join(os.homedir(), 'Library', 'Application Support', 'ngrok', 'ngrok.yml'),
@@ -111,73 +111,4 @@ function getStaticDomain() {
   }
 
   return null;
-}
-
-function handleRequest(req, res) {
-  // Parse URL and remove query string
-  const url = req.url.split('?')[0];
-
-  // Determine file path
-  let filePath;
-  if (url === '/' || url === '/index.html') {
-    filePath = path.join(PROJECT_ROOT, 'index.html');
-  } else {
-    filePath = path.join(PROJECT_ROOT, url);
-  }
-
-  // Security check: ensure file is within project root
-  const normalizedPath = path.normalize(filePath);
-  if (!normalizedPath.startsWith(PROJECT_ROOT)) {
-    res.writeHead(403, { 'Content-Type': 'text/plain' });
-    res.end('403 Forbidden');
-    return;
-  }
-
-  // Check if file exists
-  if (!fs.existsSync(filePath)) {
-    res.writeHead(404, { 'Content-Type': 'text/plain' });
-    res.end('404 Not Found');
-    return;
-  }
-
-  // Check if path is a directory
-  const stat = fs.statSync(filePath);
-  if (stat.isDirectory()) {
-    res.writeHead(403, { 'Content-Type': 'text/plain' });
-    res.end('403 Forbidden: Directory listing not allowed');
-    return;
-  }
-
-  // Determine content type
-  const ext = path.extname(filePath).toLowerCase();
-  const contentTypes = {
-    '.html': 'text/html',
-    '.js': 'application/javascript',
-    '.json': 'application/json',
-    '.zip': 'application/zip',
-    '.css': 'text/css',
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.gif': 'image/gif',
-    '.svg': 'image/svg+xml',
-    '.txt': 'text/plain',
-  };
-  const contentType = contentTypes[ext] || 'application/octet-stream';
-
-  // Serve file
-  res.writeHead(200, {
-    'Content-Type': contentType,
-    'Content-Length': stat.size,
-    'Access-Control-Allow-Origin': '*',
-  });
-
-  const readStream = fs.createReadStream(filePath);
-  readStream.on('error', (err) => {
-    console.error('Error reading file:', err);
-    if (!res.headersSent) {
-      res.writeHead(500, { 'Content-Type': 'text/plain' });
-    }
-    res.end('500 Internal Server Error');
-  });
-  readStream.pipe(res);
 }

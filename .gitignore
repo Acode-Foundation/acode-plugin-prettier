@@ -2,3 +2,6 @@ node_modules
 test.mjs
 dist.zip
 dist/
+dist.zip.tmp
+.env*
+!.env.example

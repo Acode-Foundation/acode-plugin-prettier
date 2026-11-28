@@ -10,7 +10,7 @@ async function main() {
   console.log('+--------------+');
   const webpack = fork(path.resolve(__dirname, './run-webpack.js'));
   webpack.on('message', (chunk) => {
-    if (!serverStarted && chunk.search(/compiled\ssuccessfully/)) {
+    if (!serverStarted && /compiled (successfully|with \d+ warnings?)/.test(chunk)) {
       startServer();
       serverStarted = true;
     }
