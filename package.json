@@ -14,7 +14,7 @@
     "toml": "^5.0.1"
   },
   "devDependencies": {
-    "@babel/cli": "^7.29.7",
+    "@babel/cli": "^8.1.5",
     "@babel/core": "^7.29.16",
     "@babel/preset-env": "^7.29.14",
     "@codemirror/state": "^6.7.6",
